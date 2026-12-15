@@ -1,0 +1,798 @@
+package sse
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/compress"
+	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+const dataFrameOverhead = len("data: \n\n")
+
+type panicStringer struct{}
+
+func (*panicStringer) String() string {
+	panic("String must not be called for SSE data")
+}
+
+// sseTestFrame writes event with writeEvent and returns what reached the writer.
+func sseTestFrame(t *testing.T, event Event) string {
+	t.Helper()
+
+	var buf bytes.Buffer
+	w := bufio.NewWriter(&buf)
+	require.NoError(t, writeEvent(w, event))
+	require.NoError(t, w.Flush())
+	return buf.String()
+}
+
+// sseTestStream returns a stream that writes to the returned buffer and is
+// closed when the test ends.
+func sseTestStream(t *testing.T) (*Stream, *bytes.Buffer) {
+	t.Helper()
+
+	var buf bytes.Buffer
+	stream := newStream(context.Background(), bufio.NewWriter(&buf), "")
+	t.Cleanup(stream.closeStream)
+	return stream, &buf
+}
+
+// sseTestOnClose serves handler behind an OnClose hook and returns the error
+// the hook received. The test fails if the hook is not called.
+func sseTestOnClose(t *testing.T, handler func(fiber.Ctx, *Stream) error) error {
+	t.Helper()
+
+	closed := make(chan error, 1)
+
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler:          handler,
+		OnClose:          func(_ fiber.Ctx, err error) { closed <- err },
+	}))
+
+	apptest.Expect(t, app, "/events", fiber.StatusOK)
+	return apptest.Recv(t, closed, time.Second, "OnClose was not called")
+}
+
+// Test_SSE_EventFrames covers the frame writeEvent writes for an event.
+func Test_SSE_EventFrames(t *testing.T) {
+	t.Parallel()
+	longLine := strings.Repeat("x", 5000)
+	for _, tc := range []struct {
+		name  string
+		want  string
+		event Event
+	}{
+		{
+			name:  "writes frame",
+			event: Event{ID: " 42 ", Name: "update", Data: "one\r\ntwo", Retry: 2500 * time.Millisecond},
+			want:  "id: 42\nevent: update\nretry: 2500\ndata: one\ndata: two\n\n",
+		},
+		{name: "omits whitespace-only fields", event: Event{ID: "   ", Name: "   ", Data: "ok"}, want: "data: ok\n\n"},
+		// panicStringer.String panics: a typed nil must be JSON encoded, never stringified.
+		{name: "JSON encodes typed nil stringer", event: Event{Data: (*panicStringer)(nil)}, want: "data: null\n\n"},
+		{name: "omits data for untyped nil", event: Event{ID: "42"}, want: "id: 42\n\n"},
+		{name: "writes raw JSON data", event: Event{Data: json.RawMessage(`{"hello":"world"}`)}, want: "data: {\"hello\":\"world\"}\n\n"},
+		{name: "writes byte slice data", event: Event{Data: []byte("hello\nworld")}, want: "data: hello\ndata: world\n\n"},
+		{name: "writes typed nil byte slice", event: Event{Data: []byte(nil)}, want: "data: \n\n"},
+		{
+			name: "splits mixed line breaks in byte slices", event: Event{Data: []byte("one\r\ntwo\rthree\n\r\n")},
+			want: "data: one\ndata: two\ndata: three\ndata: \ndata: \n\n",
+		},
+		{
+			name: "splits raw JSON lines", event: Event{Data: json.RawMessage("{\r\n\"x\":1\r}")},
+			want: "data: {\ndata: \"x\":1\ndata: }\n\n",
+		},
+		{name: "preserves trailing data newline", event: Event{Data: "hello\n"}, want: "data: hello\ndata: \n\n"},
+		{name: "preserves intentional blank data line", event: Event{Data: "hello\n\n"}, want: "data: hello\ndata: \ndata: \n\n"},
+		{
+			name:  "JSON encodes data",
+			event: Event{Name: "message", Data: map[string]string{"hello": "world"}},
+			want:  "event: message\ndata: {\"hello\":\"world\"}\n\n",
+		},
+		{
+			name: "sub-millisecond retry rounds up", event: Event{Data: "x", Retry: 500 * time.Microsecond},
+			want: "retry: 1\ndata: x\n\n",
+		},
+		{
+			name:  "large second data line preserves preceding fields",
+			event: Event{ID: "42", Name: "update", Retry: time.Second, Data: "first\r\n" + longLine + "\n"},
+			want:  "id: 42\nevent: update\nretry: 1000\ndata: first\ndata: " + longLine + "\ndata: \n\n",
+		},
+		{
+			name:  "large ID and name preserve all fields",
+			event: Event{ID: longLine, Name: longLine, Retry: time.Duration(math.MaxInt64), Data: ""},
+			want:  "id: " + longLine + "\nevent: " + longLine + "\nretry: 9223372036855\ndata: \n\n",
+		},
+		{
+			name:  "writes oversized byte-backed data",
+			event: Event{Data: []byte(longLine + "\nlast")},
+			want:  "data: " + longLine + "\ndata: last\n\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, sseTestFrame(t, tc.event))
+		})
+	}
+}
+
+// Test_SSE_EventFrameSizes checks frame output around the writer's buffer capacity.
+func Test_SSE_EventFrameSizes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		size         int
+		fromCapacity bool
+	}{
+		{name: "1 KiB", size: 1 << 10},
+		{name: "below capacity", size: -1, fromCapacity: true},
+		{name: "at capacity", fromCapacity: true},
+		{name: "above capacity", size: 1, fromCapacity: true},
+		{name: "8 KiB", size: 8 << 10},
+		{name: "64 KiB", size: 64 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			w := bufio.NewWriter(&buf)
+			size := tc.size
+			if tc.fromCapacity {
+				size += w.Available() - dataFrameOverhead
+			}
+			data := strings.Repeat("x", size)
+			require.NoError(t, writeEvent(w, Event{Data: data}))
+			require.NoError(t, w.Flush())
+			require.Equal(t, "data: "+data+"\n\n", buf.String())
+		})
+	}
+}
+
+// Test_SSE_EventAllocations stays sequential because AllocsPerRun cannot run in a parallel test.
+func Test_SSE_EventAllocations(t *testing.T) {
+	w := bufio.NewWriter(io.Discard)
+	stream := newStream(context.Background(), w, "")
+	t.Cleanup(stream.closeStream)
+	for _, tc := range []struct {
+		name  string
+		event Event
+	}{
+		{name: "data", event: Event{Data: "hello"}},
+		{name: "multiline", event: Event{ID: "42", Name: "update", Retry: time.Second, Data: "one\ntwo"}},
+		{name: "at capacity", event: Event{Data: strings.Repeat("x", w.Size()-dataFrameOverhead)}},
+		{name: "large multiline", event: Event{Data: strings.Repeat(strings.Repeat("x", 1023)+"\n", 64)}},
+		{name: "large CRLF", event: Event{Data: strings.Repeat(strings.Repeat("x", 1022)+"\r\n", 64)}},
+		{name: "byte slice", event: Event{Data: []byte("one\r\ntwo")}},
+		{name: "raw JSON", event: Event{Data: json.RawMessage(`{"status":"ready"}`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := apptest.FewestAllocs(3, 100, func() { require.NoError(t, stream.Event(tc.event)) })
+			require.Zero(t, allocs)
+		})
+	}
+}
+
+// Test_SSE_EventRejectsFieldInjection verifies that an invalid ID or name leaves no frame behind.
+func Test_SSE_EventRejectsFieldInjection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		event Event
+	}{
+		{name: "invalid id", event: Event{ID: "42\nretry: 1", Data: "ignored"}},
+		{name: "invalid name", event: Event{ID: "42", Name: "update\rretry: 1", Data: "ignored"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			w := bufio.NewWriter(&buf)
+			require.ErrorIs(t, writeEvent(w, tc.event), errInvalidField)
+			require.NoError(t, w.Flush())
+			require.Empty(t, buf.String())
+		})
+	}
+}
+
+func Test_SSE_NewUsesAppJSONEncoder(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{
+		JSONEncoder: func(any) ([]byte, error) { return []byte(`{"encoded":"custom"}`), nil },
+	})
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			return stream.Event(Event{Data: map[string]string{"hello": "world"}})
+		},
+	}))
+
+	apptest.ExpectBody(t, app, "/events", fiber.StatusOK, "data: {\"encoded\":\"custom\"}\n\n")
+}
+
+func Test_SSE_EventDoesNotWritePartialFrameWhenDataMarshalFails(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	w := bufio.NewWriter(&buf)
+
+	require.Error(t, writeEvent(w, Event{ID: "42", Name: "broken", Data: func() {}}))
+	require.NoError(t, w.Flush())
+
+	require.Empty(t, buf.String())
+}
+
+func Test_SSE_CommentSanitizesLines(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		comment string
+		want    string
+	}{
+		{name: "empty", want: ":\n\n"},
+		{name: "spaces", comment: "  ", want: ":\n\n"},
+		{name: "single line", comment: " first ", want: ": first\n\n"},
+		{name: "mixed endings", comment: " a\r\nb \r c\nd", want: ": a\n: b\n: c\n: d\n\n"},
+		{name: "empty lines", comment: " \r\n \r ", want: ": \n: \n: \n\n"},
+		{name: "keep tabs", comment: " \t \n ", want: ": \t\n: \n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			w := bufio.NewWriterSize(&buf, 8)
+			require.NoError(t, writeComment(w, tc.comment))
+			require.NoError(t, w.Flush())
+			require.Equal(t, tc.want, buf.String())
+		})
+	}
+}
+
+// Test_SSE_FrameWritersReturnWriterError covers the frame writers on a writer that fails.
+func Test_SSE_FrameWritersReturnWriterError(t *testing.T) {
+	t.Parallel()
+	eventWriter := func(event Event) func(*bufio.Writer) error {
+		return func(w *bufio.Writer) error { return writeEvent(w, event) }
+	}
+	for _, tc := range []struct {
+		write         func(*bufio.Writer) error
+		name          string
+		size          int
+		alreadyFailed bool
+	}{
+		{name: "oversized event", size: 1, write: eventWriter(Event{ID: "42", Name: "update", Data: "hello\nworld"})},
+		{name: "final blank line", size: 12, write: eventWriter(Event{Data: "hello"})},
+		{name: "latched error", size: 16, alreadyFailed: true, write: eventWriter(Event{Retry: time.Second})},
+		{name: "heartbeat", size: 1, write: func(w *bufio.Writer) error { return writeComment(w, "") }},
+		{name: "comment line", size: 1, write: func(w *bufio.Writer) error { return writeComment(w, "abc") }},
+		{name: "comment final blank line", size: 6, write: func(w *bufio.Writer) error { return writeComment(w, "abc") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			writeErr := errors.New("write failed")
+			w := bufio.NewWriterSize(errWriter{err: writeErr}, tc.size)
+			if tc.alreadyFailed {
+				// An oversized write reaches the underlying writer and latches its error.
+				_, err := w.Write(make([]byte, tc.size+1))
+				require.ErrorIs(t, err, writeErr)
+			}
+			require.ErrorIs(t, tc.write(w), writeErr)
+		})
+	}
+}
+
+func Test_SSE_NewWritesHeadersAndEvents(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	var capturedLastEventID string
+	app.Get("/events", New(Config{
+		Retry:            time.Second,
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			capturedLastEventID = stream.LastEventID()
+			return stream.Event(Event{Name: "ready", Data: "ok"})
+		},
+	}))
+
+	req := httptest.NewRequest(fiber.MethodGet, "/events", http.NoBody)
+	req.Header.Set("Last-Event-ID", "last-1")
+	resp := apptest.Do(t, app, req)
+	require.Equal(t, "last-1", capturedLastEventID)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, fiber.MIMETextEventStream, resp.Header.Get(fiber.HeaderContentType))
+	require.Equal(t, "no-cache", resp.Header.Get(fiber.HeaderCacheControl))
+	require.Equal(t, "keep-alive", resp.Header.Get(fiber.HeaderConnection))
+	require.Equal(t, "no", resp.Header.Get("X-Accel-Buffering"))
+
+	require.Equal(t, "retry: 1000\n\nevent: ready\ndata: ok\n\n", apptest.Body(t, resp))
+}
+
+func Test_SSE_NewWritesHeartbeat(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		HeartbeatInterval: 5 * time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			select {
+			case <-time.After(150 * time.Millisecond):
+				return nil
+			case <-stream.Done():
+				return stream.Err()
+			}
+		},
+	}))
+
+	resp := apptest.Do(t, app, "/events")
+	body := apptest.Body(t, resp)
+	require.Contains(t, body, ":\n\n")
+}
+
+func Test_SSE_OnCloseReceivesNilAfterNormalClose(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, sseTestOnClose(t, func(_ fiber.Ctx, stream *Stream) error { return stream.Event(Event{Data: "ok"}) }))
+}
+
+func Test_SSE_StreamComment(t *testing.T) {
+	t.Parallel()
+	stream, buf := sseTestStream(t)
+
+	require.NoError(t, stream.Comment("hello"))
+	require.Equal(t, ": hello\n\n", buf.String())
+}
+
+func Test_SSE_StreamRetryIgnoresNonPositiveDuration(t *testing.T) {
+	t.Parallel()
+	stream, buf := sseTestStream(t)
+
+	require.NoError(t, stream.Retry(0))
+	require.NoError(t, stream.Retry(-time.Second))
+	require.Empty(t, buf.String())
+}
+
+// Test_SSE_StreamRetryWithSmallBuffer checks retry frames that fit or span writes after formatting.
+func Test_SSE_StreamRetryWithSmallBuffer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		want  string
+		retry time.Duration
+		size  int
+	}{
+		{name: "fits after formatting", size: 16, retry: 1500 * time.Microsecond, want: "retry: 2\n\n"},
+		{name: "spans writes", size: 1, retry: 1500 * time.Microsecond, want: "retry: 2\n\n"},
+		{name: "long delay spans writes", size: 16, retry: math.MaxInt64, want: "retry: 9223372036855\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			stream := newStream(context.Background(), bufio.NewWriterSize(&buf, tc.size), "")
+			t.Cleanup(stream.closeStream)
+			require.NoError(t, stream.Retry(tc.retry))
+			require.Equal(t, tc.want, buf.String())
+		})
+	}
+}
+
+func Test_SSE_StreamReturnsWriterError(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		write func(*Stream) error
+		name  string
+	}{
+		{name: "comment", write: func(s *Stream) error { return s.Comment("hello") }},
+		{name: "retry", write: func(s *Stream) error { return s.Retry(time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			writeErr := errors.New("write failed")
+			stream := newStream(context.Background(), bufio.NewWriterSize(errWriter{err: writeErr}, 1), "")
+
+			require.ErrorIs(t, tc.write(stream), writeErr)
+			require.ErrorIs(t, stream.Err(), writeErr)
+		})
+	}
+}
+
+func Test_SSE_StreamConcurrentWrites(t *testing.T) {
+	t.Parallel()
+	stream, buf := sseTestStream(t)
+
+	const writers = 16
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() { errs <- stream.Event(Event{Name: "message", Data: i}) })
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, writers, strings.Count(buf.String(), "event: message\n"))
+	require.Equal(t, writers, strings.Count(buf.String(), "data: "))
+}
+
+func Test_SSE_StreamContextCanceledOnClose(t *testing.T) {
+	t.Parallel()
+	stream, _ := sseTestStream(t)
+	stream.closeStream()
+
+	apptest.Recv(t, stream.Context().Done(), time.Second, "stream context was not canceled")
+}
+
+func Test_SSE_NewStreamUsesBackgroundContextWhenNil(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	stream := newStream(nil, bufio.NewWriter(&buf), "") //nolint:staticcheck // Covers the nil fallback branch in newStream.
+	defer stream.closeStream()
+
+	require.NotNil(t, stream.Context())
+	require.NoError(t, stream.Context().Err())
+}
+
+func Test_SSE_StreamErrAfterNormalClose(t *testing.T) {
+	t.Parallel()
+	stream, _ := sseTestStream(t)
+	stream.closeStream()
+
+	require.NoError(t, stream.Err())
+	require.ErrorIs(t, stream.Event(Event{Data: "late"}), errStreamClosed)
+}
+
+func Test_SSE_StreamReturnsLatchedError(t *testing.T) {
+	t.Parallel()
+	writeErr := errors.New("write failed")
+	stream := newStream(context.Background(), bufio.NewWriter(errWriter{err: writeErr}), "")
+
+	require.ErrorIs(t, stream.Event(Event{Data: "hello"}), writeErr)
+	require.ErrorIs(t, stream.Event(Event{Data: "again"}), writeErr)
+}
+
+func Test_SSE_StreamWriteError(t *testing.T) {
+	t.Parallel()
+	writeErr := errors.New("write failed")
+	stream := newStream(context.Background(), bufio.NewWriter(errWriter{err: writeErr}), "")
+
+	require.ErrorIs(t, stream.Event(Event{Data: "hello"}), writeErr)
+	require.ErrorIs(t, stream.Err(), writeErr)
+	apptest.Recv(t, stream.Done(), time.Second, "stream was not closed after write error")
+}
+
+// Test_SSE_OversizeFrameWriteFailure checks that a partial write closes the stream and latches the error.
+func Test_SSE_OversizeFrameWriteFailure(t *testing.T) {
+	t.Parallel()
+	writeErr := errors.New("write failed")
+	var output bytes.Buffer
+	w := bufio.NewWriterSize(sseWriteFunc(func(p []byte) (int, error) {
+		if output.Len() > 0 {
+			return 0, writeErr
+		}
+		return output.Write(p)
+	}), 16)
+	stream := newStream(context.Background(), w, "")
+	t.Cleanup(stream.closeStream)
+	require.ErrorIs(t, stream.Event(Event{ID: "42", Data: strings.Repeat("x", 100)}), writeErr)
+	require.Equal(t, "id: 42\ndata: xxx", output.String())
+	apptest.Recv(t, stream.Done(), time.Second, "stream was not closed after write error")
+	require.ErrorIs(t, stream.Event(Event{Data: "again"}), writeErr)
+	require.Equal(t, "id: 42\ndata: xxx", output.String())
+}
+
+func Test_SSE_InterruptedClientClosesStream(t *testing.T) {
+	t.Parallel()
+	const (
+		testTimeout                  = time.Second
+		disconnectObservationTimeout = 2 * time.Second
+	)
+
+	app := fiber.New()
+	handlerDone := make(chan error, 1)
+	onCloseDone := make(chan error, 1)
+
+	app.Get("/events", New(Config{
+		HeartbeatInterval: 100 * time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			if err := stream.Event(Event{Data: "ready"}); err != nil {
+				handlerDone <- err
+				return err
+			}
+
+			<-stream.Done()
+			err := stream.Err()
+			handlerDone <- err
+			return err
+		},
+		OnClose: func(_ fiber.Ctx, err error) { onCloseDone <- err },
+	}))
+
+	resp := apptest.Do(t, app, "/events", fiber.TestConfig{FailOnTimeout: false, Timeout: testTimeout})
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+
+	// conventions:ignore body-read: a stream cut by the timeout ends with io.ErrUnexpectedEOF, which is expected
+	body, err := io.ReadAll(resp.Body)
+	require.True(t, err == nil || errors.Is(err, io.ErrUnexpectedEOF))
+	require.Contains(t, string(body), "data: ready\n\n")
+
+	const wait = disconnectObservationTimeout
+	require.Error(t, apptest.Recv(t, handlerDone, wait, "handler did not observe the interrupted client"))
+	require.Error(t, apptest.Recv(t, onCloseDone, wait, "OnClose was not called after the interrupted client"))
+}
+
+func Test_SSE_HandlerErrorCallsOnClose(t *testing.T) {
+	t.Parallel()
+	handlerErr := errors.New("boom")
+	require.ErrorIs(t, sseTestOnClose(t, func(fiber.Ctx, *Stream) error { return handlerErr }), handlerErr)
+}
+
+func Test_SSE_HandlerPanicCallsOnClose(t *testing.T) {
+	t.Parallel()
+	require.EqualError(t, sseTestOnClose(t, func(fiber.Ctx, *Stream) error { panic("boom") }), "sse: handler panic: boom")
+}
+
+func Test_SSE_NewPanicsWithoutHandler(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, "sse: Handler must not be nil", func() { New() })
+}
+
+func Test_SSE_StopHeartbeatIsIdempotent(t *testing.T) {
+	t.Parallel()
+	stream, _ := sseTestStream(t)
+
+	stop := stream.startHeartbeat(time.Hour)
+	require.NotNil(t, stop)
+	require.NotPanics(t, stop)
+	require.NotPanics(t, stop)
+}
+
+func Test_SSE_StartHeartbeatReturnsNilForNonPositiveInterval(t *testing.T) {
+	t.Parallel()
+	stream, _ := sseTestStream(t)
+
+	require.Nil(t, stream.startHeartbeat(0))
+	require.Nil(t, stream.startHeartbeat(-time.Second))
+}
+
+type errWriter struct {
+	err error
+}
+
+type sseWriteFunc func([]byte) (int, error)
+
+func (fn sseWriteFunc) Write(p []byte) (int, error) { return fn(p) }
+
+func (w errWriter) Write([]byte) (int, error) {
+	return 0, fmt.Errorf("test writer: %w", w.err)
+}
+
+// Benchmark_SSE_StreamEvent measures frame encoding and flushing across event formats and sizes.
+func Benchmark_SSE_StreamEvent(b *testing.B) {
+	w := bufio.NewWriter(io.Discard)
+	maxBufferedData := w.Size() - dataFrameOverhead
+	line := strings.Repeat("x", 1023) + "\n"
+	for _, tc := range []struct {
+		name  string
+		event Event
+	}{
+		{name: "data", event: Event{Data: "hello"}},
+		{
+			name:  "multiline",
+			event: Event{ID: "42", Name: "update", Retry: 2500 * time.Millisecond, Data: "first line\nsecond line\n"},
+		},
+		{name: "json", event: Event{Data: struct{ Status string }{Status: "ready"}}},
+		{name: "bytes", event: Event{Data: []byte("hello")}},
+		{name: "raw_json", event: Event{Data: json.RawMessage(`{"status":"ready"}`)}},
+		{name: "payload_1k", event: Event{Data: strings.Repeat("x", 1<<10)}},
+		{name: "below_boundary", event: Event{Data: strings.Repeat("x", maxBufferedData-1)}},
+		{name: "at_boundary", event: Event{Data: strings.Repeat("x", maxBufferedData)}},
+		{name: "above_boundary", event: Event{Data: strings.Repeat("x", maxBufferedData+1)}},
+		{name: "payload_4k", event: Event{Data: strings.Repeat("x", 4<<10)}},
+		{name: "large", event: Event{Data: strings.Repeat("x", 8<<10)}},
+		{name: "payload_64k", event: Event{Data: strings.Repeat("x", 64<<10)}},
+		{name: "multiline_64k", event: Event{Data: strings.Repeat(line, 64)}},
+		{name: "multiline_1m", event: Event{Data: strings.Repeat(line, 1024)}},
+		{name: "multiline_crlf_1m", event: Event{Data: strings.Repeat(strings.Repeat("x", 1022)+"\r\n", 1024)}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stream := newStream(context.Background(), w, "")
+			b.Cleanup(stream.closeStream)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := stream.Event(tc.event); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Benchmark_SSE_StreamComment measures writing and flushing SSE comments and heartbeats.
+func Benchmark_SSE_StreamComment(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		comment string
+	}{
+		{name: "heartbeat"},
+		{name: "single_line", comment: " connected "},
+		{name: "multiline_lf", comment: " first line \n second line \n third line "},
+		{name: "multiline_crlf", comment: " first line \r\n second line \r\n third line "},
+		{name: "multiline_64k", comment: strings.Repeat(strings.Repeat("x", 1023)+"\n", 64)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stream := newStream(context.Background(), bufio.NewWriter(io.Discard), "")
+			b.Cleanup(stream.closeStream)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := stream.Comment(tc.comment); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func Benchmark_sanitizeField(b *testing.B) {
+	inputs := []string{
+		"tick",                                 // short: scalar path
+		"6ba7b810-9dad-11d1-80b4-00c04fd430c8", // typical event ID
+		"a longer event name for dashboards",
+	}
+	var s string
+	var err error
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, in := range inputs {
+			s, err = sanitizeField(in)
+		}
+	}
+	_, _ = s, err
+}
+
+func Test_SSE_RetryMillisecondsStaysPositive(t *testing.T) {
+	t.Parallel()
+	// Rounding must not overflow into a negative "retry:" value.
+	require.Positive(t, retryMilliseconds(time.Duration(math.MaxInt64)))
+	require.Positive(t, retryMilliseconds(time.Duration(math.MaxInt64)-1))
+	require.Equal(t, int64(1), retryMilliseconds(time.Nanosecond))
+	require.Equal(t, int64(2), retryMilliseconds(time.Millisecond+time.Nanosecond))
+}
+
+// Middleware still uses c after c.Next, and reading the request rearranges its
+// header store, so Handler must not get c before the chain has returned.
+func Test_SSE_HandlerStartsAfterMiddlewareChain(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(compress.New())
+	var isUnwound atomic.Bool
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		time.Sleep(5 * time.Millisecond)
+		c.IPs() // walks the headers, which moves the cookies out of the header store
+		isUnwound.Store(true)
+		return err
+	})
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler: func(c fiber.Ctx, stream *Stream) error {
+			return stream.Event(Event{Name: c.Cookies("theme"), Data: isUnwound.Load()})
+		},
+	}))
+
+	for _, coding := range []string{"", "gzip"} {
+		isUnwound.Store(false)
+		cookie := apptest.WithHeader(fiber.HeaderCookie, "theme=dark")
+		req := apptest.Req(fiber.MethodGet, "/events", cookie, apptest.WithHeader(fiber.HeaderAcceptEncoding, coding))
+		resp := apptest.Do(t, app, req)
+
+		// compress leaves an event stream alone, so it goes out as written whatever the client accepts
+		require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding), coding)
+		require.Equal(t, "event: dark\ndata: true\n\n", apptest.Body(t, resp), coding)
+	}
+}
+
+// fasthttp closes a HEAD response's body unread, and the connection is free
+// for the next request at once.
+func Test_SSE_UnreadBodyRunsNoHandler(t *testing.T) {
+	t.Parallel()
+	var handlers, closes atomic.Int32
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			handlers.Add(1)
+			return stream.Comment("open")
+		},
+		OnClose: func(fiber.Ctx, error) { closes.Add(1) },
+	}))
+
+	for range 20 {
+		resp := apptest.Expect(t, app, apptest.Req(fiber.MethodHead, "/events"), fiber.StatusOK)
+		require.Equal(t, fiber.MIMETextEventStream, resp.Header.Get(fiber.HeaderContentType))
+	}
+
+	apptest.ExpectBody(t, app, "/events", fiber.StatusOK, ": open\n\n")
+	require.Equal(t, int32(1), handlers.Load())
+	require.Equal(t, int32(1), closes.Load(), "the body ends after OnClose")
+}
+
+// fasthttp reuses the RequestCtx once it has closed the response body, which it
+// does when the client is gone.
+func Test_SSE_CloseWaitsForCallbacks(t *testing.T) {
+	t.Parallel()
+	type seen struct {
+		user          any
+		authorization string
+	}
+	started := make(chan *Stream, 1)
+	handlerSaw := make(chan seen, 1)
+	onCloseSaw := make(chan seen, 1)
+	onCloseErr := make(chan error, 1)
+
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler: func(c fiber.Ctx, stream *Stream) error {
+			started <- stream
+			if err := stream.Comment("open"); err != nil {
+				return err
+			}
+			<-stream.Done()
+			handlerSaw <- seen{user: c.Locals("user"), authorization: utils.CopyString(c.Get(fiber.HeaderAuthorization))}
+			return stream.Err()
+		},
+		OnClose: func(c fiber.Ctx, err error) {
+			onCloseSaw <- seen{user: c.Locals("user"), authorization: utils.CopyString(c.Get(fiber.HeaderAuthorization))}
+			onCloseErr <- err
+		},
+	}))
+
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.SetRequestURI("/events")
+	fctx.Request.Header.Set(fiber.HeaderLastEventID, "first-request")
+	fctx.Request.Header.Set(fiber.HeaderAuthorization, "Bearer first")
+	fctx.SetUserValue("user", "first")
+	app.Handler()(fctx)
+
+	// The server sends part of the stream, fails to write to the gone client,
+	// closes the body and parses the next request into the same RequestCtx.
+	n, err := fctx.Response.BodyStream().Read(make([]byte, 64))
+	require.NoError(t, err)
+	require.Positive(t, n)
+	require.NoError(t, fctx.Response.CloseBodyStream())
+	fctx.Request.Reset()
+	fctx.Request.Header.Set(fiber.HeaderAuthorization, "Bearer other")
+	fctx.Request.Header.Set(fiber.HeaderLastEventID, "other-request")
+	fctx.SetUserValue("user", "other")
+
+	first := seen{user: "first", authorization: "Bearer first"}
+	select {
+	case got := <-handlerSaw:
+		require.Equal(t, first, got)
+	default:
+		t.Fatal("Handler was still running after the body was closed")
+	}
+	select {
+	case got := <-onCloseSaw:
+		require.Equal(t, first, got)
+		require.ErrorIs(t, <-onCloseErr, errStreamClosed)
+	default:
+		t.Fatal("OnClose had not run when the body was closed")
+	}
+	require.Equal(t, "first-request", (<-started).LastEventID())
+}
