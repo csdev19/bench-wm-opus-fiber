@@ -1,0 +1,1048 @@
+package timeout
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
+)
+
+var (
+	// Custom error that we treat like a timeout when returned by the handler.
+	errCustomTimeout = errors.New("custom timeout error")
+
+	// Some unrelated error that should NOT trigger a request timeout.
+	errUnrelated = errors.New("unmatched error")
+)
+
+// sleepWithContext simulates a task that takes `d` time, but returns `te` if the context is canceled.
+func sleepWithContext(ctx context.Context, d time.Duration, te error) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop() // Clean up the timer
+
+	select {
+	case <-ctx.Done():
+		return te
+	case <-timer.C:
+		return nil
+	}
+}
+
+// sleepHandler returns a handler that works for d, gives up with context.DeadlineExceeded when the
+// request's context ends first, and otherwise answers with body.
+func sleepHandler(d time.Duration, body string) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if err := sleepWithContext(c.Context(), d, context.DeadlineExceeded); err != nil {
+			return err
+		}
+		return c.SendString(body)
+	}
+}
+
+// timedGet sends GET path through app, requires the 503 of a timed-out request
+// and returns how long the app took to answer.
+func timedGet(t *testing.T, app *fiber.App, path string) time.Duration {
+	t.Helper()
+	start := time.Now()
+	resp := apptest.Do(t, app, path)
+	elapsed := time.Since(start)
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode, "Expected 503 Service Unavailable")
+	return elapsed
+}
+
+// releaseAndAwaitReclaim closes release, which the handler that holds the abandoned ctx c waits on, and requires
+// the ctx to be reclaimed once the handler is done: IsAbandoned flips back, which only the reclaim does.
+func releaseAndAwaitReclaim(t *testing.T, c fiber.Ctx, release chan struct{}, msg string) {
+	t.Helper()
+	close(release)
+	require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, 5*time.Millisecond, msg)
+}
+
+// TestTimeout_Statuses tests the status a handler behind the middleware is
+// answered with when it completes within the allotted timeout, fails with an
+// error or a panic, or has no deadline to exceed.
+func TestTimeout_Statuses(t *testing.T) {
+	t.Parallel()
+	sleepThenOK := func(c fiber.Ctx) error {
+		time.Sleep(50 * time.Millisecond)
+		return c.SendString("No timeout used")
+	}
+	for _, tc := range []struct {
+		handler fiber.Handler
+		name    string
+		cfg     []Config // the arguments of New after the handler
+		want    int
+	}{
+		{
+			// The handler sleeps for 10ms, well under the 50ms limit.
+			name:    "completes within the timeout",
+			handler: sleepHandler(10*time.Millisecond, "OK"),
+			cfg:     []Config{{Timeout: 50 * time.Millisecond}},
+			want:    fiber.StatusOK,
+		},
+		{
+			// Returning a user-defined error is also treated as a timeout.
+			name: "custom timeout error",
+			handler: func(c fiber.Ctx) error {
+				// Sleep might time out, or might return early. If the context is canceled,
+				// we treat errCustomTimeout as a 'timeout-like' condition.
+				if err := sleepWithContext(c.Context(), 200*time.Millisecond, errCustomTimeout); err != nil {
+					return fmt.Errorf("wrapped: %w", err)
+				}
+				return c.SendString("Should never get here")
+			},
+			cfg:  []Config{{Timeout: 50 * time.Millisecond, Errors: []error{errCustomTimeout}}},
+			want: fiber.StatusServiceUnavailable,
+		},
+		{
+			// An error that is neither a deadline exceeded nor a custom 'timeout'
+			// error is propagated as a regular 500 (internal server error).
+			name:    "unmatched error",
+			handler: func(_ fiber.Ctx) error { return errUnrelated },
+			cfg:     []Config{{Timeout: 100 * time.Millisecond, Errors: []error{errCustomTimeout}}},
+			want:    fiber.StatusInternalServerError,
+		},
+		{
+			// The edge case where the timeout is zero, here by leaving the Config out.
+			// Usually this means the request can never exceed a 'deadline' – effectively no timeout.
+			name:    "zero duration",
+			handler: sleepThenOK,
+			want:    fiber.StatusOK,
+		},
+		{
+			// Negative timeout values fall back to zero.
+			name:    "negative duration",
+			handler: sleepThenOK,
+			cfg:     []Config{{Timeout: -100 * time.Millisecond}},
+			want:    fiber.StatusOK,
+		},
+		{
+			// A panic in the handler results in 500 Internal Server Error.
+			name:    "panic in the handler",
+			handler: func(_ fiber.Ctx) error { panic("test panic") },
+			cfg:     []Config{{Timeout: 100 * time.Millisecond}},
+			want:    fiber.StatusInternalServerError,
+		},
+		{
+			// When the handler returns a timeout error and no OnTimeout is configured,
+			// invokeOnTimeout falls back to fiber.ErrServiceUnavailable. The handler
+			// returns immediately so the result is processed via the handler-returned
+			// branch deterministically.
+			name:    "deadline error without OnTimeout",
+			handler: func(_ fiber.Ctx) error { return context.DeadlineExceeded },
+			cfg:     []Config{{Timeout: time.Second}},
+			want:    fiber.StatusServiceUnavailable,
+		},
+		{
+			// The Next function skips the middleware.
+			name: "Next skips the middleware",
+			handler: func(c fiber.Ctx) error {
+				time.Sleep(100 * time.Millisecond)
+				return c.SendString("OK")
+			},
+			cfg:  []Config{{Timeout: 10 * time.Millisecond, Next: func(_ fiber.Ctx) bool { return true }}},
+			want: fiber.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", New(tc.handler, tc.cfg...))
+			apptest.Expect(t, app, "/", tc.want)
+		})
+	}
+}
+
+// TestTimeout_ReturnsEarlyOnCancel verifies that a handler listening for the
+// context's cancelation returns when the timeout fires, well before its own work
+// would have finished. The handler's work time and the bound are spread far
+// apart on purpose: a tight bound measures runner load, not early return.
+func TestTimeout_ReturnsEarlyOnCancel(t *testing.T) {
+	t.Parallel()
+	const handlerSleep = 2 * time.Second
+	for _, tc := range []struct {
+		handler fiber.Handler
+		name    string
+		timeout time.Duration
+		bound   time.Duration
+	}{
+		{
+			name:    "sleep with context",
+			handler: sleepHandler(handlerSleep, "Should never get here"),
+			timeout: 50 * time.Millisecond, bound: handlerSleep / 2,
+		},
+		{
+			// Would take 500ms but checks the context every 10ms.
+			name: "context polling loop",
+			handler: func(c fiber.Ctx) error {
+				for range 50 {
+					select {
+					case <-c.Context().Done():
+						return c.Context().Err()
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+				return c.SendString("completed")
+			},
+			timeout: 30 * time.Millisecond, bound: 100 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", New(tc.handler, Config{Timeout: tc.timeout}))
+			require.Less(t, timedGet(t, app, "/"), tc.bound, "handler should return early on context cancelation")
+		})
+	}
+}
+
+// TestTimeout_DefaultStatus pins the default 503 (RFC 9110 §15.6.4): 408 would
+// invite a retry while the timed-out handler may still be running.
+func TestTimeout_DefaultStatus(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+
+	var sideEffects atomic.Int32
+	app.Post("/charge", New(func(c fiber.Ctx) error {
+		// Work that ignores the context, so it finishes after the response went out.
+		time.Sleep(150 * time.Millisecond)
+		sideEffects.Add(1)
+		return c.SendString("charged")
+	}, Config{Timeout: 20 * time.Millisecond}))
+
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/charge"), fiber.StatusServiceUnavailable)
+	require.NotEqual(t, fiber.StatusRequestTimeout, resp.StatusCode)
+
+	require.Equal(t, fiber.ErrServiceUnavailable.Message, apptest.Body(t, resp))
+
+	// The premise: the timed-out handler runs to completion after the response.
+	require.Zero(t, sideEffects.Load())
+	require.Eventually(t, func() bool { return sideEffects.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// TestTimeout_OnTimeoutChoosesStatus shows how to keep or choose another
+// status: return the error from OnTimeout. The error shapes the response, body
+// included.
+func TestTimeout_OnTimeoutChoosesStatus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		want *fiber.Error
+		name string
+	}{
+		{name: "request timeout", want: fiber.ErrRequestTimeout},
+		{name: "gateway timeout", want: fiber.ErrGatewayTimeout},
+		{name: "custom message", want: fiber.NewError(fiber.StatusGatewayTimeout, "upstream too slow")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			app.Get("/slow", New(func(c fiber.Ctx) error {
+				<-c.Context().Done()
+				<-release
+				return nil
+			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: func(_ fiber.Ctx) error { return tc.want }}))
+
+			resp := apptest.Expect(t, app, "/slow", tc.want.Code)
+			require.Equal(t, tc.want.Message, apptest.Body(t, resp))
+		})
+	}
+}
+
+// TestTimeout_ContextPropagation verifies that the timeout context is properly
+// passed to the handler so it can detect cancelation (Issue #3671).
+func TestTimeout_ContextPropagation(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+
+	errCh := make(chan error, 1)
+
+	app.Get("/context-aware", New(func(c fiber.Ctx) error {
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+
+		select {
+		case <-timer.C:
+			errCh <- nil
+			return c.SendString("completed")
+
+		case <-c.Context().Done():
+			errCh <- c.Context().Err()
+			return c.Context().Err()
+		}
+	}, Config{Timeout: 50 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/context-aware", fiber.StatusServiceUnavailable)
+
+	handlerErr := apptest.Recv(t, errCh, time.Second, "timed out waiting for handler to report context state")
+	require.ErrorIs(t, handlerErr, context.DeadlineExceeded, "handler should report DeadlineExceeded")
+}
+
+// TestTimeout_DefaultResponseClearsBufferedBody verifies that the default timeout
+// response does not disclose data buffered by a handler that timed out before
+// completing successfully.
+func TestTimeout_DefaultResponseClearsBufferedBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+
+	app.Get("/partial", New(func(c fiber.Ctx) error {
+		require.NoError(t, c.SendString("LEAKED-PARTIAL-SECRET"))
+		<-c.Context().Done()
+		return c.Context().Err()
+	}, Config{Timeout: 20 * time.Millisecond}))
+
+	apptest.ExpectBody(t, app, "/partial", fiber.StatusServiceUnavailable, fiber.ErrServiceUnavailable.Message)
+}
+
+func TestTimeout_CustomHandler(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	var called atomic.Int32
+
+	app.Get("/custom-handler", New(sleepHandler(100*time.Millisecond, "should not reach"), Config{
+		Timeout: 20 * time.Millisecond,
+		OnTimeout: func(c fiber.Ctx) error {
+			called.Add(1)
+			return c.Status(408).JSON(fiber.Map{"error": "timeout"})
+		},
+	}))
+
+	resp := apptest.Expect(t, app, "/custom-handler", fiber.StatusRequestTimeout)
+	require.Equal(t, int32(1), called.Load())
+
+	body := apptest.Body(t, resp)
+	require.JSONEq(t, `{"error":"timeout"}`, body)
+}
+
+// TestTimeout_OnTimeoutResponse exercises the timeout path (tCtx.Done()) with
+// a custom OnTimeout handler. The handler blocks past the deadline so the
+// middleware takes the timeout branch rather than the handler-returned branch.
+func TestTimeout_OnTimeoutResponse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, path string
+		written    string // what OnTimeout writes, "" for nothing
+		want       string
+	}{
+		// OnTimeout shapes the response body.
+		{"writes response", "/on-timeout-body", "custom timeout body", "custom timeout body"},
+		// OnTimeout leaves the response untouched (still default 200/empty), so the
+		// middleware falls back to writing the default 503 timeout response.
+		{"empty response", "/on-timeout-empty", "", fiber.ErrServiceUnavailable.Message},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+
+			var called atomic.Int32
+			app.Get(tc.path, New(func(c fiber.Ctx) error {
+				// Wait until the deadline fires, then linger so the middleware has
+				// already selected the timeout case before we return.
+				<-c.Context().Done()
+				time.Sleep(40 * time.Millisecond)
+				return nil
+			}, Config{
+				Timeout: 20 * time.Millisecond,
+				OnTimeout: func(c fiber.Ctx) error {
+					called.Add(1)
+					if tc.written == "" {
+						return nil // Intentionally do not write any response.
+					}
+					return c.Status(fiber.StatusServiceUnavailable).SendString(tc.written)
+				},
+			}))
+
+			resp := apptest.Expect(t, app, tc.path, fiber.StatusServiceUnavailable)
+			require.Equal(t, int32(1), called.Load())
+			require.Equal(t, tc.want, apptest.Body(t, resp))
+		})
+	}
+}
+
+func TestIsTimeoutError(t *testing.T) {
+	t.Parallel()
+	customErr := errors.New("custom timeout")
+	for _, tc := range []struct {
+		err    error
+		name   string
+		custom []error
+		want   bool
+	}{
+		{name: "deadline exceeded", err: context.DeadlineExceeded, want: true},
+		{name: "wrapped deadline exceeded", err: fmt.Errorf("wrap: %w", context.DeadlineExceeded), want: true},
+		{name: "custom error", err: customErr, custom: []error{customErr}, want: true},
+		{name: "wrapped custom error", err: fmt.Errorf("wrap: %w", customErr), custom: []error{customErr}, want: true},
+		{name: "unrelated error", err: errUnrelated, custom: []error{customErr}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, isTimeoutError(tc.err, tc.custom))
+		})
+	}
+}
+
+// TestIsTimeoutError_WithOnTimeout verifies that custom OnTimeout is called for custom errors.
+func TestIsTimeoutError_WithOnTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := apptest.Ctx(t, fiber.New())
+
+	called := false
+	cfg := Config{
+		Timeout: 100 * time.Millisecond,
+		Errors:  []error{errCustomTimeout},
+		OnTimeout: func(_ fiber.Ctx) error {
+			called = true
+			return errors.New("handled")
+		},
+	}
+
+	handler := New(func(_ fiber.Ctx) error { return fmt.Errorf("wrap: %w", errCustomTimeout) }, cfg)
+	require.EqualError(t, handler(ctx), "handled")
+	require.True(t, called)
+}
+
+// TestTimeout_ImmediateReturn verifies that the middleware returns immediately on timeout
+// without waiting for the handler to finish (using Abandon mechanism).
+func TestTimeout_ImmediateReturn(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+
+	handlerStarted := make(chan struct{})
+	handlerDone := make(chan struct{})
+
+	app.Get("/immediate", New(func(_ fiber.Ctx) error {
+		close(handlerStarted)
+		// Handler takes 500ms but middleware should return after 20ms
+		time.Sleep(500 * time.Millisecond)
+		close(handlerDone)
+		return nil
+	}, Config{Timeout: 20 * time.Millisecond}))
+
+	// Middleware should return immediately after timeout, not wait 500ms
+	elapsed := timedGet(t, app, "/immediate")
+	require.Less(t, elapsed, 100*time.Millisecond, "middleware should return immediately on timeout")
+
+	// Wait for handler to verify it was abandoned properly
+	<-handlerStarted
+	select {
+	case <-handlerDone:
+		// Handler finished - cleanup goroutine should have released context
+	case <-time.After(1 * time.Second):
+		t.Log("Handler still running (expected for abandoned context)")
+	}
+}
+
+func TestTimeout_PanicAfterTimeout(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+
+	panicDone := make(chan struct{})
+	app.Get("/panic-after-timeout", New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		defer close(panicDone)
+		panic("panic after timeout")
+	}, Config{Timeout: 20 * time.Millisecond}))
+
+	// With immediate return, we get 503 (not 500) because panic happens after middleware returned
+	apptest.Expect(t, app, "/panic-after-timeout", fiber.StatusServiceUnavailable)
+
+	// Wait for panic to occur and be handled by cleanup goroutine
+	apptest.Recv(t, panicDone, 200*time.Millisecond, "panic did not occur")
+}
+
+// TestTimeout_ContextCleanup verifies that the context is properly released
+// after the handler finishes (even after timeout).
+func TestTimeout_ContextCleanup(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+
+	handlerDone := make(chan struct{})
+	app.Get("/cleanup", New(func(c fiber.Ctx) error {
+		defer close(handlerDone)
+		<-c.Context().Done()
+		// Small delay to simulate cleanup
+		time.Sleep(50 * time.Millisecond)
+		return nil
+	}, Config{Timeout: 20 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/cleanup", fiber.StatusServiceUnavailable)
+
+	// Wait for handler to finish - cleanup goroutine should release context
+	apptest.Recv(t, handlerDone, 200*time.Millisecond, "handler did not finish")
+	// Give cleanup goroutine time to run
+	time.Sleep(20 * time.Millisecond)
+}
+
+func TestTimeout_AbandonMechanism(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	ctx := app.AcquireCtx(&fasthttp.RequestCtx{})
+	t.Cleanup(ctx.ForceRelease)
+
+	require.False(t, ctx.IsAbandoned())
+	ctx.Abandon()
+	require.True(t, ctx.IsAbandoned())
+
+	// ReleaseCtx should be a no-op when abandoned: this guards the SSE-style use
+	// of Abandon(), where a context never armed for reclamation stays out of the pool.
+	app.ReleaseCtx(ctx)
+	require.True(t, ctx.IsAbandoned(), "ReleaseCtx should not release abandoned context")
+
+	// Note: We intentionally do NOT test ForceRelease here.
+	// In the timeout middleware, abandoned contexts are NOT released back to the pool
+	// to avoid race conditions with requestHandler. This is the same approach
+	// fasthttp uses for timed-out RequestCtx objects.
+}
+
+// TestTimeout_AbandonedCtxReclaimed verifies the fix for #4359: a timed-out
+// request's context is NOT reclaimed while its handler is still running, and IS
+// returned to the pool once the handler finishes or panics (proven by
+// IsAbandoned flipping back to false, which only ForceRelease does).
+func TestTimeout_AbandonedCtxReclaimed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		panics bool
+	}{
+		{name: "handler returns"},
+		{name: "panic after timeout", panics: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+
+			ctxCh := make(chan fiber.Ctx, 1)
+			release := make(chan struct{})
+			app.Get("/reclaim", New(func(c fiber.Ctx) error {
+				ctxCh <- c
+				// Keep "running" past the timeout until the test releases us, simulating
+				// a slow upstream.
+				<-release
+				if tc.panics {
+					panic("panic after timeout")
+				}
+				return nil
+			}, Config{Timeout: 20 * time.Millisecond}))
+
+			apptest.Expect(t, app, "/reclaim", fiber.StatusServiceUnavailable)
+
+			c := apptest.Recv(t, ctxCh, time.Second, "handler did not start")
+
+			// Handler is still running -> the abandoned context must NOT be reclaimed yet.
+			require.True(t, c.IsAbandoned(), "context reclaimed while handler still running")
+			time.Sleep(30 * time.Millisecond)
+			require.True(t, c.IsAbandoned(), "context reclaimed while handler still running")
+
+			// Let the handler finish; the context must now be reclaimed (pooled).
+			releaseAndAwaitReclaim(t, c, release, "abandoned context was not reclaimed after the handler finished")
+		})
+	}
+}
+
+type neverReturningReader struct{}
+
+func (neverReturningReader) Read(_ []byte) (int, error) { select {} }
+
+// Test_Timeout_ResponseUnwritten covers the OnTimeout fallback's decision on its own.
+func Test_Timeout_ResponseUnwritten(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		stream io.Reader // the body stream the handler set, if any
+		name   string
+		body   string // the body the handler buffered, if any
+		want   bool
+	}{
+		{name: "nothing written", want: true},
+		{name: "stream with a payload", stream: strings.NewReader("streamed"), want: true},
+		{name: "stream that yields nothing", stream: strings.NewReader(""), want: true},
+		{name: "reader that never returns", stream: neverReturningReader{}, want: true},
+		{name: "buffered body the handler already wrote", body: "handler-body", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := &fasthttp.Response{}
+			if tc.stream != nil {
+				resp.SetBodyStream(tc.stream, -1)
+			}
+			if tc.body != "" {
+				resp.SetBodyString(tc.body)
+			}
+			require.Equal(t, tc.want, timeoutResponseUnwritten(resp))
+		})
+	}
+}
+
+func Test_Timeout_OnTimeout_ResetsBodyStream(t *testing.T) {
+	t.Parallel()
+	resp := &fasthttp.Response{}
+	resp.SetBodyStream(neverReturningReader{}, -1)
+
+	require.True(t, timeoutResponseUnwritten(resp))
+
+	// What handleTimeout does once the check passes. ResetBody closes the stream
+	// instead of draining it, so this returns rather than blocking on the reader.
+	resp.ResetBody()
+	resp.SetStatusCode(fiber.StatusServiceUnavailable)
+	resp.SetBodyString(fiber.ErrServiceUnavailable.Message)
+
+	require.False(t, resp.IsBodyStream())
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode())
+	require.Equal(t, fiber.ErrServiceUnavailable.Message, string(resp.Body()))
+}
+
+// OnTimeout answers from a response of its own, so the handler's late writes neither race nor leak into it.
+func Test_Timeout_OnTimeoutLeavesHandlerResponseAlone(t *testing.T) {
+	t.Parallel()
+	for name, waitForHandler := range map[string]bool{"concurrent": false, "after the handler wrote": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wrote := make(chan struct{})
+			app := fiber.New()
+			app.Get("/", New(func(c fiber.Ctx) error {
+				defer close(wrote)
+				_ = c.Cookies("session")
+				<-c.Context().Done()
+				c.Set("X-Late", "1")
+				return c.SendString("late")
+			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: func(fiber.Ctx) error {
+				if waitForHandler {
+					<-wrote
+				}
+				return fiber.ErrGatewayTimeout
+			}}))
+
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, "session=s1"))
+			resp := apptest.Do(t, app, req)
+			<-wrote
+			require.Equal(t, fiber.StatusGatewayTimeout, resp.StatusCode)
+			require.Empty(t, resp.Header.Get("X-Late"))
+			require.Equal(t, fiber.ErrGatewayTimeout.Message, apptest.Body(t, resp))
+		})
+	}
+}
+
+// After the deadline OnTimeout sees the request, locals and response headers as the handler got them.
+func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("id", "42")
+		c.Locals("conn", c.RequestCtx().Conn())
+		c.Set("X-Early", "1")
+		return c.Next()
+	})
+	release := make(chan struct{})
+	defer close(release)
+	app.Post("/items", New(func(c fiber.Ctx) error {
+		c.Locals("id", "handler")
+		<-c.Context().Done()
+		<-release
+		return nil
+	}, Config{Timeout: 20 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		sameConn := c.RequestCtx().Conn() == fiber.Locals[net.Conn](c, "conn")
+		return c.Status(fiber.StatusGatewayTimeout).SendString(strings.Join([]string{
+			c.Method(), c.Path(), c.Query("q"), c.Get("X-Req"), fiber.Locals[string](c, "id"), strconv.FormatBool(sameConn),
+		}, " "))
+	}}))
+
+	req := apptest.Req(fiber.MethodPost, "/items?q=1", apptest.WithHeader("X-Req", "r1"))
+	resp := apptest.Expect(t, app, req, fiber.StatusGatewayTimeout)
+	require.Equal(t, "1", resp.Header.Get("X-Early"))
+	require.Equal(t, "POST /items 1 r1 42 true", apptest.Body(t, resp))
+}
+
+// Test_Timeout_NestedOuterDeadlineFirst covers a route timeout under a shorter one
+// on app.Use: only the outer middleware times the request out and abandons the ctx.
+func Test_Timeout_NestedOuterDeadlineFirst(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(outerTimeout(Config{Timeout: 20 * time.Millisecond}))
+
+	var innerOnTimeout atomic.Int32
+	ctxCh := make(chan fiber.Ctx, 1)
+	release := make(chan struct{})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		ctxCh <- c
+		<-release
+		return nil
+	}, Config{Timeout: time.Second, OnTimeout: func(fiber.Ctx) error {
+		innerOnTimeout.Add(1)
+		return fiber.ErrServiceUnavailable
+	}}))
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+
+	c := <-ctxCh
+	require.Never(t, func() bool {
+		return !c.IsAbandoned() || innerOnTimeout.Load() != 0
+	}, 50*time.Millisecond, 5*time.Millisecond, "ctx reclaimed or timed out twice while the handler still runs")
+
+	releaseAndAwaitReclaim(t, c, release, "ctx was not reclaimed after the handler finished")
+	require.Zero(t, innerOnTimeout.Load())
+}
+
+// Test_Timeout_NestedInnerFirst covers an inner timeout that fires first while the
+// outer goroutine is still unwinding when the outer deadline fires too.
+func Test_Timeout_NestedInnerFirst(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(outerTimeout(Config{Timeout: 50 * time.Millisecond}))
+	unwind := make(chan struct{})
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		<-unwind
+		return err
+	})
+	ctxCh := make(chan fiber.Ctx, 1)
+	release := make(chan struct{})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		ctxCh <- c
+		<-release
+		return nil
+	}, Config{Timeout: 10 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+
+	c := <-ctxCh
+	close(unwind)
+	require.Never(t, func() bool {
+		return !c.IsAbandoned()
+	}, 50*time.Millisecond, 5*time.Millisecond, "ctx reclaimed while the inner handler still runs")
+
+	releaseAndAwaitReclaim(t, c, release, "ctx was not reclaimed after both goroutines finished")
+}
+
+func Test_Timeout_EnclosingDeadlineRunsInline(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/wait", outerTimeout(Config{Timeout: 20 * time.Millisecond}), New(untilDeadline, Config{Timeout: time.Second}))
+	// The enclosing deadline of the route that must answer before it is a second off, as a slow run has
+	// blown a 20 ms one: inline all the same, as the deadline comes before the route's own.
+	boom := func(fiber.Ctx) error { panic("boom") }
+	app.Get("/panic", outerTimeout(Config{Timeout: time.Second}), New(boom, Config{Timeout: 2 * time.Second}))
+
+	apptest.Expect(t, app, "/wait", fiber.StatusServiceUnavailable)
+
+	apptest.Expect(t, app, "/panic", fiber.StatusInternalServerError)
+}
+
+// A shorter deadline no timeout.New installed answers nothing when it fires, so the
+// route's own timeout still does.
+func Test_Timeout_ForeignDeadlineStillTimesOut(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		ctx, cancel := context.WithTimeout(c.Context(), 20*time.Millisecond)
+		defer cancel()
+		c.SetContext(ctx)
+		return c.Next()
+	})
+	release := make(chan struct{})
+	defer close(release)
+	app.Get("/", New(func(fiber.Ctx) error {
+		<-release
+		return nil
+	}, Config{Timeout: 100 * time.Millisecond}))
+
+	resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 2 * time.Second})
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+}
+
+// outerTimeout is a timeout.New around the rest of the chain, the middleware the timeout of a route nests in.
+func outerTimeout(cfg Config) fiber.Handler {
+	return New(func(c fiber.Ctx) error { return c.Next() }, cfg)
+}
+
+// untilDeadline blocks until the deadline of the request passes and returns the context error.
+func untilDeadline(c fiber.Ctx) error {
+	<-c.Context().Done()
+	return c.Context().Err() //nolint:wrapcheck // the handler gives up with the context error as it is
+}
+
+func nestedOnTimeout(header string, status int, calls *atomic.Int32) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		calls.Add(1)
+		c.Set(header, "1")
+		return c.Status(status).SendString(header)
+	}
+}
+
+// Test_Timeout_NestedOnTimeoutAnswersOnce covers a route timeout under one on app.Use, each with an OnTimeout:
+// the request is answered once. An enclosing timeout that fires first answers it and the inner one runs inline,
+// but an inner one still answering when the enclosing deadline passes keeps the answer.
+func Test_Timeout_NestedOnTimeoutAnswersOnce(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		winner, loser string        // the header of the OnTimeout that answers, and of the one that never runs
+		outer, inner  time.Duration // the timeouts of the middleware on app.Use and of the route
+		answer        time.Duration // how long the OnTimeout of the route takes to answer
+		status        int
+		requests      int
+	}{
+		{
+			name: "enclosing deadline first", winner: "X-Outer", loser: "X-Inner", status: fiber.StatusServiceUnavailable,
+			outer: 20 * time.Millisecond, inner: time.Second, requests: 3,
+		},
+		{
+			name: "inner answer in progress", winner: "X-Inner", loser: "X-Outer", status: fiber.StatusGatewayTimeout,
+			outer: 30 * time.Millisecond, inner: 10 * time.Millisecond, answer: 50 * time.Millisecond, requests: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := map[string]*atomic.Int32{"X-Outer": new(atomic.Int32), "X-Inner": new(atomic.Int32)}
+			inner := nestedOnTimeout("X-Inner", fiber.StatusGatewayTimeout, calls["X-Inner"])
+			app := fiber.New()
+			app.Use(outerTimeout(Config{
+				Timeout:   tc.outer,
+				OnTimeout: nestedOnTimeout("X-Outer", fiber.StatusServiceUnavailable, calls["X-Outer"]),
+			}))
+			app.Get("/", New(untilDeadline, Config{Timeout: tc.inner, OnTimeout: func(c fiber.Ctx) error {
+				time.Sleep(tc.answer)
+				return inner(c)
+			}}))
+
+			for range tc.requests {
+				resp := apptest.Do(t, app, "/")
+				body := apptest.Body(t, resp)
+				require.Equal(t, tc.status, resp.StatusCode)
+				require.Equal(t, tc.winner, body)
+				require.Empty(t, resp.Header.Get(tc.loser))
+			}
+			require.Zero(t, calls[tc.loser].Load())
+		})
+	}
+}
+
+func Test_Timeout_NestedInnerFirstLeavesContextToHandler(t *testing.T) {
+	t.Parallel()
+	var outerCalls atomic.Int32
+	app := fiber.New()
+	app.Use(outerTimeout(Config{
+		Timeout:   time.Second,
+		OnTimeout: nestedOnTimeout("X-Outer", fiber.StatusServiceUnavailable, &outerCalls),
+	}))
+	handlerDone := make(chan struct{})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		defer close(handlerDone)
+		<-c.Context().Done()
+		for range 20 {
+			if c.Context().Err() == nil {
+				return errors.New("context restored under the timed-out handler")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	}, Config{Timeout: 10 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	<-handlerDone
+	require.Zero(t, outerCalls.Load())
+}
+
+type customCtx struct {
+	fiber.DefaultCtx
+}
+
+// A ctx other than *fiber.DefaultCtx is never pooled, so neither timeout.New touches its context after timing out.
+func Test_Timeout_NestedCustomCtxLeavesContextToHandler(t *testing.T) {
+	t.Parallel()
+	app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+		return &customCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
+	})
+	app.Use(outerTimeout(Config{Timeout: 20 * time.Millisecond}))
+	app.Get("/", New(untilDeadline, Config{Timeout: 19 * time.Millisecond}))
+
+	for range 20 {
+		apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	}
+}
+
+// A handler wrapped by timeout.New inside OnTimeout runs while the request is being answered.
+func Test_Timeout_OnTimeoutCallsTimeoutHandler(t *testing.T) {
+	t.Parallel()
+	fallback := New(func(c fiber.Ctx) error {
+		time.Sleep(30 * time.Millisecond)
+		return c.Status(fiber.StatusGatewayTimeout).SendString("fallback")
+	}, Config{Timeout: 5 * time.Millisecond})
+	started := make(chan struct{})
+	app := fiber.New()
+	app.Get("/", New(func(c fiber.Ctx) error {
+		tc := c.Context()
+		close(started)
+		<-tc.Done()
+		return tc.Err()
+	}, Config{Timeout: 20 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		<-started
+		c.SetContext(context.Background())
+		return fallback(c)
+	}}))
+
+	resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 2 * time.Second})
+	body := apptest.Body(t, resp)
+	require.Equal(t, fiber.StatusGatewayTimeout, resp.StatusCode)
+	require.Equal(t, "fallback", body)
+}
+
+// OnTimeout panicking, or calling c.Next on its ctx without a route, must not hand ctx back while the handler runs.
+func Test_Timeout_OnTimeoutPanicLeavesCtxToHandler(t *testing.T) {
+	t.Parallel()
+	for name, onTimeout := range map[string]fiber.Handler{
+		"panic": func(fiber.Ctx) error { panic("boom") },
+		"next":  func(c fiber.Ctx) error { return c.Next() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			abandoned := make(chan bool, 1)
+			app := fiber.New()
+			app.Use(recoverer.New())
+			app.Get("/", New(func(c fiber.Ctx) error {
+				<-c.Context().Done()
+				<-release
+				abandoned <- c.IsAbandoned()
+				c.Cookie(&fiber.Cookie{Name: "session", Value: "late"})
+				return nil
+			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: onTimeout}))
+
+			resp := apptest.Do(t, app, "/")
+			close(release)
+			require.True(t, <-abandoned, "ctx was released while the handler still ran")
+			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie))
+			require.Equal(t, fiber.ErrInternalServerError.Message, apptest.Body(t, resp))
+		})
+	}
+}
+
+// Test_Timeout_ReturnsErrServiceUnavailable covers what the outer middleware and the app's
+// ErrorHandler see once a handler outlives its deadline: the response is already
+// written, the outer middleware gets fiber.ErrServiceUnavailable, also when OnTimeout answers
+// (it skips its work on the response the handler still writes), and the ErrorHandler is not called.
+func Test_Timeout_ReturnsErrServiceUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		onTimeout fiber.Handler
+		name      string
+		body      string // what the client is answered with, the 503 message when empty
+		status    int    // what the client is answered with, 503 when zero
+		partial   bool   // the handler buffers some output before it blocks
+	}{
+		{name: "nothing written"},
+		{name: "partial output", partial: true},
+		{
+			name:      "OnTimeout answers",
+			onTimeout: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("fallback") },
+			status:    fiber.StatusOK, body: "fallback",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var errorHandlerCalls atomic.Int32
+			app := fiber.New(fiber.Config{
+				ErrorHandler: func(c fiber.Ctx, err error) error {
+					errorHandlerCalls.Add(1)
+					return c.Status(fiber.StatusTeapot).SendString(err.Error())
+				},
+			})
+
+			seen := make(chan error, 1)
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				seen <- err
+				return err
+			})
+			// Hold the handler past the deadline, so the middleware always selects the
+			// timeout rather than racing it against the handler returning.
+			release := make(chan struct{})
+			app.Get("/slow", New(func(c fiber.Ctx) error {
+				if tc.partial {
+					if err := c.SendString("partial output"); err != nil {
+						return err
+					}
+				}
+				<-c.Context().Done()
+				<-release
+				if tc.partial {
+					return c.Context().Err()
+				}
+				return nil
+			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: tc.onTimeout}))
+
+			resp, err := app.Test(apptest.Req(fiber.MethodGet, "/slow"))
+			close(release)
+			require.NoError(t, err)
+			require.Equal(t, cmp.Or(tc.status, fiber.StatusServiceUnavailable), resp.StatusCode)
+			require.Equal(t, cmp.Or(tc.body, fiber.ErrServiceUnavailable.Message), apptest.Body(t, resp))
+
+			observed := apptest.Recv(t, seen, time.Second, "outer middleware never observed the result")
+			require.ErrorIs(t, observed, fiber.ErrServiceUnavailable)
+			require.Equal(t, int32(0), errorHandlerCalls.Load())
+		})
+	}
+}
+
+// A HEAD response carries no body (RFC 9110 §9.3.2); one sent by the timeout path would be read as the start of
+// the next response on the connection.
+func Test_Timeout_HEADResponseHasNoBody(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		body   string
+		cfg    Config
+		status int
+	}{
+		"default": {cfg: Config{Timeout: 20 * time.Millisecond}, status: fiber.StatusServiceUnavailable, body: fiber.ErrServiceUnavailable.Message},
+		"OnTimeout": {
+			cfg: Config{Timeout: 20 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+				return c.Status(fiber.StatusGatewayTimeout).SendString("custom timeout")
+			}},
+			status: fiber.StatusGatewayTimeout, body: "custom timeout",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			// Held until the timeout response has been read: released by the deadline, the handler could
+			// answer first.
+			release := make(chan struct{})
+			defer close(release)
+			app.Get("/slow", New(func(fiber.Ctx) error { <-release; return nil }, tc.cfg))
+			app.Get("/fast", func(c fiber.Ctx) error { return c.SendString("fast") })
+
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			_, err := conn.Write([]byte("HEAD /slow HTTP/1.1\r\nHost: example.com\r\n\r\nGET /fast HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+			require.NoError(t, err)
+
+			br := bufio.NewReader(conn)
+			head, err := http.ReadResponse(br, &http.Request{Method: fiber.MethodHead})
+			require.NoError(t, err)
+			require.NoError(t, head.Body.Close())
+			require.Equal(t, tc.status, head.StatusCode)
+			require.Equal(t, strconv.Itoa(len(tc.body)), head.Header.Get(fiber.HeaderContentLength))
+			next, err := br.ReadString('\n')
+			require.NoError(t, err)
+			require.Equal(t, "HTTP/1.1 200 OK\r\n", next)
+		})
+	}
+}
